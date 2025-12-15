@@ -158,12 +158,13 @@ class SimulatedDRO:
     def __init__(self,
                  snr=20.0, # Reasonable SNR
                  t_start=0.0,
-                 t_intval=0.02,
+                 t_intval=0.2, # 50 points to match training
                  t_end=10.0,
-                 flow=(0.5, 3.0),
+                 flow=(0.5, 4.0),
                  vp=(0.05, 0.3),
                  ve=(0.1, 0.5),
-                 ps=(0.1, 1.5)):
+                 ps=(0.1, 1.5),
+                 steps=(5, 5, 5, 5)): # flow, ps, vp, ve steps
 
         self.snr = snr
         self.t_start = t_start
@@ -176,10 +177,10 @@ class SimulatedDRO:
         self.ve = ve
 
         # Grid size
-        self.flowstep = 10
-        self.psstep = 10
-        self.vpstep = 5
-        self.vestep = 5
+        self.flowstep = steps[0]
+        self.psstep = steps[1]
+        self.vpstep = steps[2]
+        self.vestep = steps[3]
 
     def create_dro(self):
         # Create parameter grid
@@ -248,11 +249,12 @@ class SimulatedDRO:
         # Add noise
         myo = myo_clean.numpy()
         if self.snr > 0:
-            # Add noise based on peak signal or mean signal
-            # SNR = 20log10(Signal/Noise) -> Noise = Signal / 10^(SNR/20)
-            signal_power = np.mean(myo**2)
-            noise_power = signal_power / (10**(self.snr/10))
-            noise = np.random.normal(0, np.sqrt(noise_power), myo.shape)
+            # Match PhysicsDataset noise: Peak-based SNR
+            # SNR = 20log10(Peak/NoiseStd) -> NoiseStd = Peak / 10^(SNR/20)
+            peak = np.max(myo, axis=1, keepdims=True)
+            ratio = 10**(self.snr/20)
+            noise_std = peak / ratio
+            noise = np.random.normal(0, 1, myo.shape) * noise_std
             myo += noise
             
         # Reshape curves
@@ -282,7 +284,13 @@ class PhysicsDataset(IterableDataset):
                 t_max = 10.0 + torch.rand(1).item() * 5.0
                 time = torch.linspace(0, t_max, self.t_len).unsqueeze(0).repeat(self.batch_size, 1)
             else:
-                time = torch.linspace(0, 10.0, self.t_len).unsqueeze(0).repeat(self.batch_size, 1)
+                # Use arange to match SimulatedDRO and generate_defect_dro (dt=0.2)
+                # arange(0, 10, 0.2) gives 50 points [0, ..., 9.8]
+                time = torch.arange(0, 10.0, 0.2).unsqueeze(0).repeat(self.batch_size, 1)
+                # Ensure length matches t_len if t_len is not 50
+                if time.shape[1] != self.t_len:
+                    # Fallback to linspace if t_len is custom
+                    time = torch.linspace(0, 10.0, self.t_len).unsqueeze(0).repeat(self.batch_size, 1)
 
             # AIF
             if self.fixed_aif:
@@ -299,64 +307,12 @@ class PhysicsDataset(IterableDataset):
                 myo = batched_calculate_2cxm(params, time, aif)
                 
                 # Add noise
-                # Current noise level: 5% of the peak signal for each curve
-                noise_level = 0.05 * myo.max(dim=1, keepdim=True)[0] # 5% noise
+                # SNR 20 means Signal/Noise = 10. So Noise = 0.1 * Signal.
+                noise_level = 0.1 * myo.max(dim=1, keepdim=True)[0] 
                 noise = torch.randn_like(myo) * noise_level
                 myo_noisy = myo + noise
 
             yield myo_noisy, aif, time, params
-
-        def visualize_dataset(dataset, save_path="dataset_sample.png"):
-            """
-            Visualizes a few samples from the dataset to verify data generation.
-            """
-            print("Visualizing dataset samples...")
-            
-            # Get a batch
-            iter_data = iter(dataset)
-            myo, aif, time, params = next(iter_data)
-            
-            # Convert to numpy
-            myo = myo.cpu().numpy()
-            aif = aif.cpu().numpy()
-            time = time.cpu().numpy()
-            params = params.cpu().numpy()
-            
-            # Plot 4 samples
-            fig, axes = plt.subplots(2, 2, figsize=(12, 10))
-            axes = axes.flatten()
-            
-            for i in range(4):
-                ax = axes[i]
-                t = time[i]
-                
-                # Plot AIF (scaled down for visibility if needed, or separate axis)
-                ax.plot(t, aif[i], 'b--', label="AIF", alpha=0.6)
-                
-                # Plot Myo
-                ax.plot(t, myo[i], 'r-', label="Myo (Noisy)", linewidth=2)
-                ax.plot(t, myo[i], 'r.', markersize=5, alpha=0.5) # Add dots to show points
-                
-                # Title with params
-                # params: flow, vp, ve, ps
-                p = params[i]
-                ax.set_title(f"Sample {i}\nFlow={p[0]:.2f}, Vp={p[1]:.2f}, Ve={p[2]:.2f}, PS={p[3]:.2f}")
-                ax.legend()
-                ax.grid(True)
-                
-            plt.tight_layout()
-            plt.savefig(save_path)
-            plt.close()
-            print(f"Saved dataset visualization to {save_path}")
-            
-            # Print stats
-            print(f"Dataset Batch Stats:")
-            print(f"  Myo Shape: {myo.shape}")
-            print(f"  AIF Shape: {aif.shape}")
-            print(f"  Time Shape: {time.shape}")
-            print(f"  Params Shape: {params.shape}")
-            print(f"  Myo Range: [{myo.min():.4f}, {myo.max():.4f}]")
-            print(f"  AIF Range: [{aif.min():.4f}, {aif.max():.4f}]")
 
 # Global cache for visualization
 _VISUALIZATION_CACHE = {}
@@ -368,6 +324,7 @@ def visualize_results(model, step, save_dir="results"):
     """
     global _VISUALIZATION_CACHE
     
+    # ... (Keep cache loading logic the same) ...
     if not os.path.exists(save_dir):
         os.makedirs(save_dir)
         
@@ -385,28 +342,16 @@ def visualize_results(model, step, save_dir="results"):
         print("Running LSE (Batched PyTorch)...")
         device = next(model.parameters()).device
         
-        # Ensure correct dimensions for LSE
         # Ensure time/aif are batched
-        # time: [T] -> [N, T]
-        # aif: [1, T] -> [N, T]
-        
         all_myo = torch.tensor(myo_flat, dtype=torch.float32).to(device)
-        
-        # Handle time
         time_t = torch.tensor(time, dtype=torch.float32).to(device)
-        if time_t.dim() == 1:
-            all_time = time_t.unsqueeze(0).repeat(N, 1)
-        else:
-            all_time = time_t.repeat(N, 1)
+        if time_t.dim() == 1: all_time = time_t.unsqueeze(0).repeat(N, 1)
+        else: all_time = time_t.repeat(N, 1)
             
-        # Handle AIF
         aif_t = torch.tensor(aif, dtype=torch.float32).to(device)
-        if aif_t.dim() == 1:
-            all_aif = aif_t.unsqueeze(0).repeat(N, 1)
-        elif aif_t.dim() == 2 and aif_t.shape[0] == 1:
-            all_aif = aif_t.repeat(N, 1)
-        else:
-            all_aif = aif_t
+        if aif_t.dim() == 1: all_aif = aif_t.unsqueeze(0).repeat(N, 1)
+        elif aif_t.dim() == 2 and aif_t.shape[0] == 1: all_aif = aif_t.repeat(N, 1)
+        else: all_aif = aif_t
         
         params_lse_tensor = fit_least_squares_batched(all_time, all_aif, all_myo, steps=100)
         params_lse = params_lse_tensor.cpu().numpy().reshape(H, W, 4)
@@ -421,28 +366,33 @@ def visualize_results(model, step, save_dir="results"):
     H, W, T = myo_grid.shape
     N = H * W
     
-    # Flatten for processing
     myo_flat = myo_grid.reshape(N, T)
     
     # 1. Model Prediction
     model.eval()
     device = next(model.parameters()).device
     
-    # Batch processing for model to avoid OOM
     batch_size = 1024
     params_pred_list = []
     
+    # IMPORT SCALE PARAMS
+    from models import scale_params 
+
     with torch.no_grad():
         for i in range(0, N, batch_size):
             batch_myo = torch.tensor(myo_flat[i:i+batch_size], dtype=torch.float32).to(device)
-            # aif is [1, T] numpy array.
-            # We want [B, T].
-            # torch.tensor(aif) -> [1, T]
-            # .repeat(B, 1) -> [B, T]
             batch_aif = torch.tensor(aif, dtype=torch.float32).repeat(batch_myo.shape[0], 1).to(device)
             batch_time = torch.tensor(time, dtype=torch.float32).unsqueeze(0).repeat(batch_myo.shape[0], 1).to(device)
             
-            preds = model(batch_myo, batch_aif, batch_time)
+            # MDN Output: mu is [0, 1]
+            mu, sigma, pi = model(batch_myo, batch_aif, batch_time)
+            
+            # --- FIX: SCALE BACK TO PHYSICAL UNITS ---
+            mu_phys = scale_params(mu, device)
+            
+            # Expected Value: sum(pi * mu_phys)
+            preds = torch.sum(pi * mu_phys, dim=2)
+            
             params_pred_list.append(preds.cpu().numpy())
             
     params_pred_flat = np.concatenate(params_pred_list, axis=0)
@@ -452,14 +402,16 @@ def visualize_results(model, step, save_dir="results"):
     param_names = ['Flow', 'Vp', 'Ve', 'PS']
     fig, axes = plt.subplots(4, 3, figsize=(15, 20))
     
-    # Columns: GT, Model, LSE
-    # Rows: Flow, Vp, Ve, PS
-    
     for i, p_name in enumerate(param_names):
-        # Determine common scale for this parameter
+        # Determine common scale for this parameter based on GT
         vmin = np.min(params_gt[:, :, i])
         vmax = np.max(params_gt[:, :, i])
         
+        # If the grid has padding (zeros), vmin might be 0 which ruins contrast
+        # Use percentile to ignore the 0-padding if relevant
+        if vmin == 0 and np.percentile(params_gt[:, :, i], 5) > 0.01:
+             vmin = np.percentile(params_gt[:, :, i], 1)
+
         # GT
         im0 = axes[i, 0].imshow(params_gt[:, :, i], vmin=vmin, vmax=vmax, cmap='viridis')
         axes[i, 0].set_title(f"GT {p_name}")
@@ -532,3 +484,172 @@ def visualize_dataset(dataset, save_path="dataset_sample.png"):
     print(f"  Params Shape: {params.shape}")
     print(f"  Myo Range: [{myo.min():.4f}, {myo.max():.4f}]")
     print(f"  AIF Range: [{aif.min():.4f}, {aif.max():.4f}]")
+
+# ==========================================
+# 3. Defect DRO & Visualization
+# ==========================================
+
+def generate_defect_dro(grid_size=10, snr=20.0):
+    """
+    Generates a specific 10x10 grid with a defect (low flow square),
+    matching the setup in bayesian_perfusion.py but using PyTorch physics.
+    """
+    # Time
+    t_start, t_end, dt = 0, 10, 0.2 # 50 points to match training
+    time = torch.arange(t_start, t_end, dt, dtype=torch.float32)
+    
+    # AIF
+    aif = gaussian_exp_aif(time) # [1, T]
+    
+    # Parameters Grid
+    # Background: Normal Flow (2.5)
+    # Defect: Low Flow (0.8)
+    flow_map = torch.ones((grid_size, grid_size)) * 2.5
+    center = grid_size // 2
+    flow_map[center-1:center+2, center-1:center+2] = 0.8
+    
+    # Other parameters constant-ish
+    vp_map = torch.ones((grid_size, grid_size)) * 0.15
+    ve_map = torch.ones((grid_size, grid_size)) * 0.25
+    ps_map = torch.ones((grid_size, grid_size)) * 1.0
+    
+    # Stack into [H, W, 4]
+    params_grid = torch.stack([flow_map, vp_map, ve_map, ps_map], dim=-1)
+    
+    # Flatten for simulation: [N, 4]
+    N = grid_size * grid_size
+    params_flat = params_grid.view(N, 4)
+    
+    # Expand Time/AIF for batch
+    time_batch = time.repeat(N, 1) # [N, T]
+    aif_batch = aif.repeat(N, 1)   # [N, T]
+    
+    # Simulate
+    with torch.no_grad():
+        myo_clean = batched_calculate_2cxm(params_flat, time_batch, aif_batch)
+        
+    # Add Noise
+    myo = myo_clean.clone()
+    if snr > 0:
+        # Match PhysicsDataset noise: Peak-based SNR
+        # SNR = 20log10(Peak/NoiseStd) -> NoiseStd = Peak / 10^(SNR/20)
+        peak = myo.max(dim=1, keepdim=True)[0]
+        ratio = 10**(snr/20)
+        noise_std = peak / ratio
+        noise = torch.randn_like(myo) * noise_std
+        myo += noise
+        
+    return time, aif, myo.view(grid_size, grid_size, -1), params_grid
+
+def visualize_defect(model, step, save_dir="results"):
+    """
+    Visualizes the model performance on the specific 'Defect' DRO.
+    Plots GT Flow, Pred Flow, and Error.
+    """
+    if not os.path.exists(save_dir):
+        os.makedirs(save_dir)
+        
+    # Generate Data
+    time, aif, myo_grid, params_gt = generate_defect_dro(grid_size=10, snr=20.0)
+    
+    H, W, T = myo_grid.shape
+    N = H * W
+    
+    # Prepare for Model
+    device = next(model.parameters()).device
+    
+    myo_flat = myo_grid.view(N, T).to(device)
+    aif_flat = aif.repeat(N, 1).to(device)
+    time_flat = time.repeat(N, 1).to(device)
+    
+    model.eval()
+    with torch.no_grad():
+        mu, sigma, pi = model(myo_flat, aif_flat, time_flat)
+        
+        # Scale mu back to physical units
+        from models import scale_params
+        mu_phys = scale_params(mu, device)
+        
+        # Expected Value
+        preds = torch.sum(pi * mu_phys, dim=2) # [N, 4]
+        
+    preds_grid = preds.view(H, W, 4).cpu().numpy()
+    params_gt_np = params_gt.numpy()
+    
+    # Plotting
+    fig, axes = plt.subplots(1, 3, figsize=(15, 5))
+    
+    # 1. GT Flow
+    im0 = axes[0].imshow(params_gt_np[:, :, 0], cmap='viridis', vmin=0, vmax=3)
+    axes[0].set_title("Ground Truth Flow")
+    plt.colorbar(im0, ax=axes[0])
+    
+    # 2. Pred Flow
+    im1 = axes[1].imshow(preds_grid[:, :, 0], cmap='viridis', vmin=0, vmax=3)
+    axes[1].set_title(f"Transformer Pred (Step {step})")
+    plt.colorbar(im1, ax=axes[1])
+    
+    # 3. Error
+    diff = np.abs(params_gt_np[:, :, 0] - preds_grid[:, :, 0])
+    im2 = axes[2].imshow(diff, cmap='hot')
+    axes[2].set_title("Absolute Error")
+    plt.colorbar(im2, ax=axes[2])
+    
+    plt.tight_layout()
+    save_path = os.path.join(save_dir, f"defect_reconstruction_step_{step:05d}.png")
+    plt.savefig(save_path)
+    plt.close()
+    print(f"Saved defect visualization to {save_path}")
+
+    # --- NEW: Visualize Distributions for Specific Voxels ---
+    # Pick Defect Voxel (Center)
+    grid_size = H
+    idx_defect = (grid_size // 2) * grid_size + (grid_size // 2)
+    
+    # Create a new figure for distributions (2x2 for 4 params)
+    fig_dist, axes_dist = plt.subplots(2, 2, figsize=(12, 10))
+    axes_flat = axes_dist.flatten()
+    
+    param_names = ["Flow", "Vp", "Ve", "PS"]
+    # Ranges from BOUNDS in models.py: Flow[0,5], Vp[0,1], Ve[0,1], PS[0,2]
+    param_ranges = [(0, 5), (0, 1), (0, 1), (0, 2)]
+    
+    for i in range(4):
+        ax = axes_flat[i]
+        name = param_names[i]
+        min_val, max_val = param_ranges[i]
+        
+        # Extract for Param i
+        # mu: [N, 4, K]
+        mu_pix = mu_phys[idx_defect, i, :].cpu().numpy()     # [K] (Use scaled mu)
+        sigma_pix = sigma[idx_defect, i, :].cpu().numpy() # [K]
+        pi_pix = pi[idx_defect, i, :].cpu().numpy()     # [K]
+        
+        gt_val = params_gt_np.reshape(-1, 4)[idx_defect, i]
+        
+        x_vals = np.linspace(min_val, max_val, 500)
+        
+        # Calculate PDF
+        pdf = np.zeros_like(x_vals)
+        for k in range(len(pi_pix)):
+            # Gaussian PDF
+            g = (1 / (sigma_pix[k] * np.sqrt(2 * np.pi))) * np.exp(-0.5 * ((x_vals - mu_pix[k]) / sigma_pix[k])**2)
+            pdf += pi_pix[k] * g
+            
+            # Optional: Plot individual components lightly
+            ax.plot(x_vals, pi_pix[k] * g, 'k--', alpha=0.2)
+            
+        ax.plot(x_vals, pdf, 'b-', linewidth=2, label="Predicted PDF")
+        ax.axvline(gt_val, color='r', linestyle='-', linewidth=2, label=f"GT {name}={gt_val:.2f}")
+        ax.set_title(f"Defect Voxel: {name} Distribution")
+        ax.legend()
+        ax.set_xlabel(name)
+        ax.set_ylabel("Probability Density")
+        
+    plt.tight_layout()
+    save_path_dist = os.path.join(save_dir, f"defect_distributions_step_{step:05d}.png")
+    plt.savefig(save_path_dist)
+    plt.close()
+    print(f"Saved distribution visualization to {save_path_dist}")
+
+    model.train()

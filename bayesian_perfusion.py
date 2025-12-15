@@ -4,6 +4,8 @@ import pymc as pm
 import arviz as az
 import pytensor.tensor as pt
 import pytensor
+import torch
+from physics import SimulatedDRO, batched_calculate_2cxm
 
 # ==========================================
 # 1. Physics & Forward Model (PyTensor)
@@ -106,100 +108,6 @@ def analytical_2cxm_pytensor(flow, vp, ve, ps, time_tensor, aif_toeplitz):
     return concentration
 
 # ==========================================
-# 2. Data Generation
-# ==========================================
-
-def generate_synthetic_data(grid_size=10, snr=20.0):
-    """
-    Generates a 10x10 grid with a defect.
-    """
-    np.random.seed(42)
-    
-    # Time
-    t_start, t_end, dt = 0, 10, 0.1
-    time = np.arange(t_start, t_end, dt)
-    
-    # AIF (Parker-like)
-    # Simple Gaussian + Decay
-    arrival = 1.0
-    width = 0.5
-    amp = 5.0
-    decay = 0.5
-    
-    gaussian = amp * np.exp(-((time - arrival)**2) / (2 * width**2))
-    sigmoid = 1 / (1 + np.exp(-10 * (time - arrival)))
-    decay_curve = amp * np.exp(-decay * (time - arrival)) * sigmoid
-    aif = gaussian * (1 - sigmoid) + decay_curve
-    
-    # Parameters Grid
-    # Background: Normal Flow
-    # Defect: Low Flow
-    
-    flow_map = np.ones((grid_size, grid_size)) * 2.5
-    # Create a defect in the center (3x3)
-    center = grid_size // 2
-    flow_map[center-1:center+2, center-1:center+2] = 0.8
-    
-    # Other parameters constant-ish
-    vp_map = np.ones((grid_size, grid_size)) * 0.15
-    ve_map = np.ones((grid_size, grid_size)) * 0.25
-    ps_map = np.ones((grid_size, grid_size)) * 1.0
-    
-    # Flatten
-    N = grid_size * grid_size
-    flow_flat = flow_map.flatten()
-    vp_flat = vp_map.flatten()
-    ve_flat = ve_map.flatten()
-    ps_flat = ps_map.flatten()
-    
-    # Generate Curves using Numpy (reuse logic from physics.py or reimplement simple)
-    # Let's reimplement simple numpy version to match PyTensor logic exactly
-    
-    # Precompute Toeplitz
-    A_mat = make_toeplitz_matrix(aif, dt)
-    
-    curves = np.zeros((N, len(time)))
-    
-    for i in range(N):
-        f, v_p, v_e, p_s = flow_flat[i], vp_flat[i], ve_flat[i], ps_flat[i]
-        
-        tb = v_p / f
-        tp = v_p / (p_s + f)
-        te = v_e / p_s
-        
-        sum_inv = (1.0 / tp) + (1.0 / te)
-        prod_inv = (1.0 / tb) * (1.0 / te)
-        disc = sum_inv**2 - 4.0 * prod_inv
-        sqrt_term = np.sqrt(max(disc, 1e-7))
-        
-        k_m = 0.5 * (sum_inv - sqrt_term)
-        k_p = 0.5 * (sum_inv + sqrt_term)
-        
-        e_factor = (k_p - (1.0 / tb)) / (k_p - k_m)
-        
-        residue = f * (e_factor * np.exp(-k_m * time) + (1 - e_factor) * np.exp(-k_p * time))
-        
-        # Convolution
-        curves[i] = A_mat @ residue
-        
-    # Add Noise
-    # SNR = 20 log10 (S / N) => N = S / 10^(SNR/20)
-    signal_mean = np.mean(curves)
-    noise_std = signal_mean / (10**(snr/20.0))
-    
-    noisy_curves = curves + np.random.normal(0, noise_std, curves.shape)
-    
-    return {
-        'time': time,
-        'aif': aif,
-        'A_mat': A_mat,
-        'flow_gt': flow_map,
-        'curves_noisy': noisy_curves,
-        'noise_std': noise_std,
-        'grid_size': grid_size
-    }
-
-# ==========================================
 # 3. PyMC Model
 # ==========================================
 
@@ -290,20 +198,59 @@ def run_bayesian_inference(data):
 # ==========================================
 
 if __name__ == "__main__":
-    # 1. Generate Data
-    data = generate_synthetic_data(grid_size=10, snr=15.0)
+    # 1. Generate Data using SimulatedDRO
+    # Use small steps to keep grid size manageable for MCMC (e.g., 10x10 = 100 voxels)
+    # steps=(flow, ps, vp, ve)
+    # Let's try to get ~100 voxels. 
+    # 3 * 3 * 3 * 3 = 81 voxels.
+    dro = SimulatedDRO(snr=20.0, steps=(5, 5, 5, 5))
+    time, aif, myo_grid, params_grid = dro.create_dro()
+    
+    # Extract dimensions
+    H, W, T = myo_grid.shape
+    N = H * W
+    print(f"Generated DRO Grid: {H}x{W} = {N} voxels")
+    
+    # Flatten
+    myo_flat = myo_grid.reshape(N, T)
+    params_flat = params_grid.reshape(N, 4)
+    
+    # Calculate A_mat
+    dt = time[1] - time[0]
+    # Ensure aif is 1D for Toeplitz construction
+    if aif.ndim > 1:
+        aif = aif.flatten()
+    A_mat = make_toeplitz_matrix(aif, dt)
+    
+    # Estimate Noise Std (Peak-based SNR 20)
+    # SimulatedDRO uses: noise_std = peak / 10^(20/20) = peak / 10
+    # We can calculate per-voxel noise std
+    peak = np.max(myo_flat, axis=1) # [N]
+    noise_std_est = peak / 10.0
+    noise_std_est = noise_std_est.reshape(-1, 1) # [N, 1] for broadcasting
+    
+    # Prepare data dict
+    data = {
+        'time': time,
+        'aif': aif,
+        'A_mat': A_mat,
+        'flow_gt': params_grid[:, :, 0], # Flow map
+        'curves_noisy': myo_flat,
+        'noise_std': noise_std_est, # Vector [N]
+        'grid_size': H
+    }
     
     # Visualize Ground Truth
     plt.figure(figsize=(10, 4))
     plt.subplot(1, 2, 1)
     plt.imshow(data['flow_gt'], cmap='viridis')
     plt.colorbar(label='Flow (ml/min/g)')
-    plt.title("Ground Truth Flow Map")
+    plt.title("Ground Truth Flow Map (DRO)")
     
     plt.subplot(1, 2, 2)
     plt.plot(data['time'], data['aif'], 'k--', label='AIF')
-    plt.plot(data['time'], data['curves_noisy'][0], 'r-', alpha=0.5, label='Voxel 0 (Noisy)')
-    plt.plot(data['time'], data['curves_noisy'][55], 'b-', alpha=0.5, label='Defect Voxel (Noisy)')
+    plt.plot(data['time'], data['curves_noisy'][0], 'r-', alpha=0.5, label='Voxel 0')
+    plt.plot(data['time'], data['curves_noisy'][-1], 'b-', alpha=0.5, label='Last Voxel')
     plt.legend()
     plt.title("Signal Curves")
     plt.tight_layout()
@@ -314,33 +261,44 @@ if __name__ == "__main__":
     trace = run_bayesian_inference(data)
     
     # 3. Analyze Results
-    # Extract posterior mean of flow
-    posterior_flow = az.summary(trace, var_names=["flow"])["mean"].values
-    posterior_flow_map = posterior_flow.reshape((10, 10))
+    param_names = ["flow", "vp", "ve", "ps"]
+    display_names = ["Flow", "Vp", "Ve", "PS"]
     
-    # Plot Comparison
-    fig, axes = plt.subplots(1, 3, figsize=(15, 5))
+    # Extract posterior means
+    posteriors = {}
+    print("Extracting posterior means...")
+    for p in param_names:
+        posteriors[p] = az.summary(trace, var_names=[p])["mean"].values.reshape(H, W)
+        
+    # Plot Comparison (4 rows x 3 columns)
+    fig, axes = plt.subplots(4, 3, figsize=(15, 20))
     
-    # GT
-    im0 = axes[0].imshow(data['flow_gt'], cmap='viridis', vmin=0, vmax=3)
-    axes[0].set_title("Ground Truth Flow")
-    plt.colorbar(im0, ax=axes[0])
-    
-    # Posterior Mean
-    im1 = axes[1].imshow(posterior_flow_map, cmap='viridis', vmin=0, vmax=3)
-    axes[1].set_title("Posterior Mean Flow (Bayesian)")
-    plt.colorbar(im1, ax=axes[1])
-    
-    # Difference
-    diff = np.abs(data['flow_gt'] - posterior_flow_map)
-    im2 = axes[2].imshow(diff, cmap='hot')
-    axes[2].set_title("Absolute Error")
-    plt.colorbar(im2, ax=axes[2])
+    for i, p_name in enumerate(param_names):
+        # GT
+        gt_map = params_grid[:, :, i]
+        vmin, vmax = gt_map.min(), gt_map.max()
+        
+        # Row i, Col 0: GT
+        im0 = axes[i, 0].imshow(gt_map, cmap='viridis', vmin=vmin, vmax=vmax)
+        axes[i, 0].set_title(f"GT {display_names[i]}")
+        plt.colorbar(im0, ax=axes[i, 0])
+        
+        # Row i, Col 1: Bayesian Mean
+        est_map = posteriors[p_name]
+        im1 = axes[i, 1].imshow(est_map, cmap='viridis', vmin=vmin, vmax=vmax)
+        axes[i, 1].set_title(f"Bayesian {display_names[i]}")
+        plt.colorbar(im1, ax=axes[i, 1])
+        
+        # Row i, Col 2: Error
+        diff = np.abs(gt_map - est_map)
+        im2 = axes[i, 2].imshow(diff, cmap='hot')
+        axes[i, 2].set_title(f"Abs Error {display_names[i]}")
+        plt.colorbar(im2, ax=axes[i, 2])
     
     plt.tight_layout()
     plt.savefig("bayesian_results.png")
     print("Saved results to bayesian_results.png")
     
-    # Plot trace for a specific voxel (e.g., center defect)
+    # Plot trace for a specific voxel
     az.plot_trace(trace, var_names=["mu_flow", "lambda_spatial"])
     plt.savefig("bayesian_trace.png")
